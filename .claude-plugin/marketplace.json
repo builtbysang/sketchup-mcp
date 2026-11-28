@@ -1,0 +1,11 @@
+{
+  "name": "sketchup-mcp",
+  "owner": { "name": "builtbysang" },
+  "plugins": [
+    {
+      "name": "sketchup",
+      "source": "./",
+      "description": "Drives SketchUp from Claude through the MCP bridge extension running inside SketchUp."
+    }
+  ]
+}
