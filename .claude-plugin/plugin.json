@@ -1,0 +1,6 @@
+{
+  "name": "sketchup",
+  "version": "0.1.18",
+  "description": "Drives SketchUp from Claude through the MCP bridge extension running inside SketchUp.",
+  "license": "MIT"
+}
