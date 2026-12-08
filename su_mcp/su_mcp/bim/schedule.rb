@@ -7,29 +7,32 @@ module SU_MCP
       def self.build(model)
         rows = {}
         unlabelled = { "routes" => 0, "metres" => 0.0 }
+        storeys = Storey.all(model)
 
-        Route.all(model).each do |group|
-          metres = Route.metres(group)
+        Route.each(model).each do |group, transform|
+          metres = Route.metres(group, transform: transform)
           label  = Label.read(group)
 
           if label.nil?
             unlabelled["routes"] += 1
-            unlabelled["metres"] = (unlabelled["metres"] + metres).round(2)
+            unlabelled["metres"] += metres
             next
           end
 
-          key = [label[:system], label[:diameter_mm], Storey.of_route(model, group)]
+          key = [label[:system], label[:diameter_mm], Storey.of_route(model, group, storeys, transform: transform), label[:material]]
           row = rows[key] ||= {
             "system" => key[0], "diameter_mm" => key[1], "storey" => key[2],
-            "material" => label[:material], "metres" => 0.0, "joints" => 0, "routes" => 0
+            "material" => key[3], "metres" => 0.0, "joints" => 0, "routes" => 0
           }
-          row["metres"] = (row["metres"] + metres).round(2)
-          row["joints"] += Route.turns(group)
+          row["metres"] += metres
+          row["joints"] += Route.turns(group, transform: transform)
           row["routes"] += 1
         end
 
-        sorted = rows.values.sort_by { |r| [r["system"], r["diameter_mm"], r["storey"]] }
+        sorted = rows.values.sort_by { |r| [r["system"], r["diameter_mm"], r["storey"], r["material"]] }
         total  = (sorted.sum { |r| r["metres"] } + unlabelled["metres"]).round(2)
+        unlabelled["metres"] = unlabelled["metres"].round(2)
+        sorted.each { |row| row["metres"] = row["metres"].round(2) }
 
         { rows: sorted, unlabelled: unlabelled, total_metres: total }
       end

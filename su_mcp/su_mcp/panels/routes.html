@@ -41,7 +41,7 @@
     </div>
     <div class="field">
       <span class="label">ø mm</span>
-      <input type="number" id="diameter" class="mono" min="0" step="1" disabled>
+      <input type="number" id="diameter" class="mono" min="0" step="any" disabled>
     </div>
     <div class="field">
       <span class="label">Vật liệu</span>
@@ -70,6 +70,7 @@
 
   var picked = null;
   var routes = [];
+  var renderedRouteSignature = '';
   var FIELDS = ['system', 'diameter', 'material', 'ifc'];
 
   function fillForm(route) {
@@ -79,16 +80,46 @@
     el('ifc').value      = route.ifc_class || 'IfcPipeSegment';
   }
 
-  function pick(id) {
-    picked = id;
-    var route = routes.filter(function (r) { return r.id === id; })[0];
+  function routeSignature(list) {
+    return JSON.stringify(list.map(function (r) {
+      return [r.id, r.metres, r.storey, r.labelled, r.system, r.diameter_mm, r.material, r.ifc_class];
+    }));
+  }
+
+  function showDiameterError(message) {
+    var input = el('diameter');
+    input.setCustomValidity(message || '');
+    input.setAttribute('aria-invalid', message ? 'true' : 'false');
+    if (message) {
+      var err = el('error');
+      err.hidden = false;
+      err.textContent = message;
+    }
+  }
+
+  // Update only the selected row and form. Ruby can call this after selecting
+  // a route without pushing a full routes_state payload back into the panel.
+  function selectRoute(id) {
+    var numericId = Number(id);
+    var sameRoute = picked === numericId;
+    picked = numericId;
+    var route = routes.filter(function (r) { return r.id === numericId; })[0];
     if (!route) return;
+
+    if (sameRoute) {
+      paintSelection();
+      return;
+    }
 
     FIELDS.forEach(function (f) { el(f).disabled = false; });
     el('apply').disabled = false;
     el('formlabel').textContent = 'Tuyến ' + id + ' · ' + metres(route.metres) + ' m · ' + route.storey;
     fillForm(route);
     paintSelection();
+  }
+
+  function pick(id) {
+    selectRoute(id);
     // Chọn luôn trong SketchUp, để biết dòng đang sửa là ống nào ngoài mô hình.
     call('pick', String(id));
   }
@@ -122,29 +153,33 @@
       b.textContent = bare.length + ' tuyến chưa gán hệ thống';
       warn.appendChild(b);
       warn.appendChild(document.createTextNode(
-        'Mét của chúng không vào bảng thống kê, và không dựng được khối.'));
+        'Mét của chúng không vào bảng chi tiết, nhưng vẫn nằm trong tổng đo; chưa thể dựng khối.'));
     }
 
     var body = el('rows');
-    body.innerHTML = '';
-    routes.forEach(function (r) {
-      var tr = document.createElement('tr');
-      tr.dataset.id = r.id;
-      tr.onclick = function () { pick(r.id); };
+    var signature = routeSignature(routes);
+    if (signature !== renderedRouteSignature) {
+      body.innerHTML = '';
+      routes.forEach(function (r) {
+        var tr = document.createElement('tr');
+        tr.dataset.id = r.id;
+        tr.onclick = function () { pick(r.id); };
 
-      [[r.id, 'n'],
-       [metres(r.metres), 'n'],
-       [r.storey, ''],
-       [r.labelled ? r.system : 'chưa gán', r.labelled ? 'sys' : 'sys bare'],
-       [r.labelled ? r.diameter_mm : '—', 'n']
-      ].forEach(function (cell) {
-        var td = document.createElement('td');
-        td.className = cell[1];
-        td.textContent = cell[0];
-        tr.appendChild(td);
+        [[r.id, 'n'],
+         [metres(r.metres), 'n'],
+         [r.storey, ''],
+         [r.labelled ? r.system : 'chưa gán', r.labelled ? 'sys' : 'sys bare'],
+         [r.labelled ? r.diameter_mm : '—', 'n']
+        ].forEach(function (cell) {
+          var td = document.createElement('td');
+          td.className = cell[1];
+          td.textContent = cell[0];
+          tr.appendChild(td);
+        });
+        body.appendChild(tr);
       });
-      body.appendChild(tr);
-    });
+      renderedRouteSignature = signature;
+    }
 
     // Tuyến đang chọn có thể vừa bị xoá khỏi mô hình; đừng giữ form trỏ vào nó.
     if (picked !== null && !routes.some(function (r) { return r.id === picked; })) {
@@ -165,7 +200,14 @@
   el('build').onclick   = function () { call('build'); };
   el('apply').onclick   = function () {
     if (picked === null) return;
-    call('label', String(picked), el('system').value, el('diameter').value,
+    var diameter = Number(el('diameter').value);
+    showDiameterError('');
+    if (!Number.isFinite(diameter) || diameter <= 0) {
+      showDiameterError('Nhập đường kính lớn hơn 0 mm.');
+      el('diameter').focus();
+      return;
+    }
+    call('label', String(picked), el('system').value, diameter,
          el('material').value, el('ifc').value);
   };
 

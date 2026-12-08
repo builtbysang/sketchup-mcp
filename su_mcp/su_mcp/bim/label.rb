@@ -11,10 +11,13 @@ module SU_MCP
       DEFAULT_CLASS = "IfcPipeSegment".freeze
 
       def self.write(entity, system:, diameter_mm:, material:, ifc_class: DEFAULT_CLASS)
+        diameter = Float(diameter_mm)
+        raise "Diameter must be greater than zero" unless diameter.finite? && diameter > 0
+
         d = definition_of(entity)
         d.set_attribute(DICT, "ifc_class", ifc_class)
         d.set_attribute(DICT, "system", system.to_s)
-        d.set_attribute(DICT, "diameter_mm", diameter_mm.to_i)
+        d.set_attribute(DICT, "diameter_mm", diameter % 1 == 0 ? diameter.to_i : diameter)
         d.set_attribute(DICT, "material", material.to_s)
         d.set_attribute(DICT, "ifc_bound", bind_classification(d, ifc_class))
         read(entity)
@@ -24,11 +27,12 @@ module SU_MCP
         d = definition_of(entity)
         system = d.get_attribute(DICT, "system")
         return nil if system.nil? || system.to_s.empty?
+        diameter = d.get_attribute(DICT, "diameter_mm", 0).to_f
 
         {
           ifc_class:   d.get_attribute(DICT, "ifc_class", DEFAULT_CLASS),
           system:      system,
-          diameter_mm: d.get_attribute(DICT, "diameter_mm", 0).to_i,
+          diameter_mm: diameter % 1 == 0 ? diameter.to_i : diameter,
           material:    d.get_attribute(DICT, "material", ""),
           ifc_bound:   !!d.get_attribute(DICT, "ifc_bound", false)
         }

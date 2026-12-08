@@ -27,20 +27,20 @@ module SU_MCP
         JSON.parse(raw).sort_by { |s| s["elevation_mm"] }
       end
 
-      def self.of(model, z_inches)
+      def self.of(model, z_inches, storeys = nil)
         z_mm  = z_inches * MM_PER_INCH
-        below = all(model).select { |s| s["elevation_mm"] <= z_mm + 1e-6 }
+        below = (storeys || all(model)).select { |s| s["elevation_mm"] <= z_mm + 1e-6 }
         below.empty? ? UNASSIGNED : below.last["name"]
       end
 
       # A riser spans two storeys; it belongs to the one it starts from. Splitting
       # it would count the same pipe twice, which is worse than putting it on the
       # lower floor.
-      def self.of_route(model, group)
-        zs = Route.segments(group).flatten.map(&:z)
+      def self.of_route(model, group, storeys = nil, transform: nil)
+        zs = Route.segments(group, transform: transform).flatten.map(&:z)
         return UNASSIGNED if zs.empty?
 
-        of(model, zs.min)
+        of(model, zs.min, storeys)
       end
     end
   end

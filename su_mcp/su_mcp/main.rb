@@ -24,7 +24,12 @@ module SU_MCP
 
   class Server
     DEFAULT_PORT   = 9876
-    MAX_LINE_BYTES = 8 * 1024 * 1024 # guard against a client that never sends \n
+    MAX_LINE_BYTES = 8 * 1024 * 1024 # maximum request line, including complete lines
+    MAX_CLIENTS = 16
+    MAX_ACCEPTS_PER_TICK = 4
+    MAX_IO_BYTES_PER_TICK = 256 * 1024
+    MAX_COMMANDS_PER_TICK = 8
+    MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024
     # Text results are clamped before they ever hit the socket: an unbounded
     # eval_ruby return value otherwise burns the caller's whole context window.
     MAX_RESULT_CHARS = (ENV['SKETCHUP_MCP_MAX_CHARS'] || 4000).to_i
@@ -37,6 +42,8 @@ module SU_MCP
       @running = false
       @timer_id = nil
       @clients = {} # socket => read buffer
+      @writes = {}
+      @read_closed = {}
       @debug   = !ENV['SKETCHUP_MCP_DEBUG'].to_s.empty?
       show_console if @debug
     end
@@ -100,6 +107,8 @@ module SU_MCP
         @last_error = nil
         @server  = TCPServer.new(@host, @port)
         @clients = {}
+        @writes = {}
+        @read_closed = {}
         @running = true
 
         @timer_id = UI.start_timer(0.1, true) { poll }
@@ -126,6 +135,8 @@ module SU_MCP
 
       @clients.each_key { |client| close_socket(client) }
       @clients = {}
+      @writes = {}
+      @read_closed = {}
 
       close_socket(@server) if @server
       @server = nil
@@ -152,18 +163,27 @@ module SU_MCP
     def poll
       return unless @running
 
+      @io_remaining = MAX_IO_BYTES_PER_TICK
+      @commands_remaining = MAX_COMMANDS_PER_TICK
       accept_pending
-      @clients.keys.each { |client| service(client) }
+      clients = @clients.keys
+      # Rotate the first client each tick so a busy connection cannot starve peers.
+      @client_cursor = ((@client_cursor || -1) + 1) % [clients.length, 1].max
+      clients.rotate(@client_cursor).each { |client| service(client) }
     rescue StandardError => e
       log "Poll error: #{e.message}"
       log e.backtrace.join("\n")
     end
 
     def accept_pending
-      loop do
+      MAX_ACCEPTS_PER_TICK.times do
         client = @server.accept_nonblock
-        client.sync = true if client.respond_to?(:sync=)
-        @clients[client] = String.new
+        if @clients.size >= MAX_CLIENTS
+          close_socket(client)
+          next
+        end
+        @clients[client] = String.new.b
+        @writes[client] = String.new.b
         debug "Client connected (#{@clients.size} open)"
         changed
       end
@@ -177,12 +197,29 @@ module SU_MCP
       buffer = @clients[client]
       return unless buffer
 
-      loop { buffer << client.read_nonblock(65_536) }
-    rescue IO::WaitReadable, Errno::EAGAIN, Errno::EWOULDBLOCK
+      flush_response(client)
       drain_lines(client, buffer)
-    rescue EOFError
-      drain_lines(client, buffer)
-      drop(client, "closed the connection")
+      return unless @clients.key?(client)
+
+      unless @read_closed[client] || !@writes[client].empty?
+        while @io_remaining > 0 && @commands_remaining > 0
+          chunk = client.read_nonblock([65_536, @io_remaining].min, exception: false)
+          break if chunk == :wait_readable
+          if chunk.nil?
+            @read_closed[client] = true
+            break
+          end
+          @io_remaining -= chunk.bytesize
+          buffer << chunk
+          drain_lines(client, buffer)
+          return unless @clients.key?(client)
+          break unless @writes[client].empty?
+        end
+      end
+      flush_response(client)
+      if @read_closed[client] && @writes[client].empty? && !buffer.include?("\n")
+        drop(client, "closed the connection")
+      end
     rescue Errno::ECONNRESET, Errno::EPIPE, IOError
       drop(client, "reset the connection")
     rescue StandardError => e
@@ -191,16 +228,20 @@ module SU_MCP
     end
 
     def drain_lines(client, buffer)
-      while (idx = buffer.index("\n"))
+      loop do
+        idx = buffer.index("\n")
+        if (idx && idx > MAX_LINE_BYTES) || (!idx && buffer.bytesize > MAX_LINE_BYTES)
+          log "Request exceeded #{MAX_LINE_BYTES} bytes"
+          drop(client, "oversized request")
+          return
+        end
+        return unless idx && @commands_remaining > 0 && @writes[client].empty?
+
+        @commands_remaining -= 1
         line = buffer.slice!(0, idx + 1).strip
         handle_line(client, line) unless line.empty?
         return unless @clients.key?(client)
       end
-
-      return unless buffer.bytesize > MAX_LINE_BYTES
-
-      log "Request exceeded #{MAX_LINE_BYTES} bytes with no newline"
-      drop(client, "oversized request")
     end
 
     def handle_line(client, line)
@@ -228,8 +269,27 @@ module SU_MCP
     def write_response(client, response)
       payload = response.to_json + "\n"
       debug "<- #{truncate(payload)}"
-      client.write(payload)
-      client.flush
+      pending = @writes[client]
+      return unless pending
+      if pending.bytesize + payload.bytesize > MAX_PENDING_WRITE_BYTES
+        drop(client, "response exceeds write queue limit")
+        return
+      end
+      pending << payload.b
+      flush_response(client)
+    end
+
+    def flush_response(client)
+      pending = @writes[client]
+      return unless pending
+
+      while !pending.empty? && @io_remaining > 0
+        written = client.write_nonblock(pending.byteslice(0, @io_remaining), exception: false)
+        break if written == :wait_writable
+
+        pending.slice!(0, written)
+        @io_remaining -= written
+      end
     rescue Errno::EPIPE, Errno::ECONNRESET, IOError => e
       drop(client, "write failed: #{e.message}")
     end
@@ -237,6 +297,8 @@ module SU_MCP
     def drop(client, reason)
       return unless @clients.delete(client)
 
+      @writes.delete(client)
+      @read_closed.delete(client)
       close_socket(client)
       debug "Client #{reason} (#{@clients.size} open)"
       changed
@@ -323,8 +385,11 @@ module SU_MCP
       debug "tool=#{tool_name} args=#{truncate(args.inspect)}"
 
       begin
-        result = with_operation(tool_name) { dispatch_tool(tool_name, args) }
-        raise "Tool #{tool_name} reported failure" unless result.is_a?(Hash) && result[:success]
+        result = with_operation(tool_name) do
+          value = dispatch_tool(tool_name, args)
+          raise "Tool #{tool_name} reported failure" unless value.is_a?(Hash) && value[:success]
+          value
+        end
 
         {
           jsonrpc: request["jsonrpc"] || "2.0",
@@ -779,6 +844,8 @@ module SU_MCP
       detail = [true, "true", 1, "1"].include?(params["detail"])
       limit  = (params["limit"] || MAX_LIST_ITEMS).to_i
       limit  = MAX_LIST_ITEMS if limit <= 0
+      limit = [limit, MAX_LIST_ITEMS].min
+      offset = [params.fetch("offset", 0).to_i, 0].max
 
       top_level = model.entities.select { |entity|
         entity.is_a?(Sketchup::Group) || entity.is_a?(Sketchup::ComponentInstance)
@@ -796,9 +863,15 @@ module SU_MCP
         layer_count: model.layers.length,
         material_count: model.materials.length,
         bounds: { min: bounds.min.to_a.map(&:to_f), max: bounds.max.to_a.map(&:to_f) },
-        entities: top_level.first(limit).map { |entity| entity_summary(entity, detail) }
+        geometry_units: "inches",
+        scope: "top_level",
+        offset: offset,
+        limit: limit,
+        total_entities: top_level.length,
+        next_offset: offset + limit < top_level.length ? offset + limit : nil,
+        entities: (top_level.slice(offset, limit) || []).map { |entity| entity_summary(entity, detail) }
       }
-      info[:entities_omitted] = top_level.length - limit if top_level.length > limit
+      info[:entities_omitted] = [top_level.length - offset - info[:entities].length, 0].max
 
       if detail
         info[:layers]    = model.layers.map(&:name)
@@ -826,6 +899,7 @@ module SU_MCP
       specs = params["components"]
       raise "create_components expects a 'components' array" unless specs.is_a?(Array)
       raise "create_components got an empty list" if specs.empty?
+      raise "create_components accepts at most #{MAX_LIST_ITEMS} components per call" if specs.length > MAX_LIST_ITEMS
 
       ids = specs.each_with_index.map do |spec, index|
         begin
@@ -2042,8 +2116,10 @@ module SU_MCP
 
     def mep_unlabelled
       model  = Sketchup.active_model
-      routes = Bim::Route.all(model).reject { |g| Bim::Label.labelled?(g) }
-      { success: true, routes: routes.map { |g| { id: g.entityID, metres: Bim::Route.metres(g) } } }
+      routes = Bim::Route.each(model).reject { |group, _transform| Bim::Label.labelled?(group) }
+      { success: true, routes: routes.map { |group, transform|
+        { id: group.entityID, metres: Bim::Route.metres(group, transform: transform) }
+      } }
     end
 
     def mep_schedule
@@ -2172,7 +2248,55 @@ module SU_MCP
     push(key)
   end
 
+  # Observe only committed state, and coalesce UI work outside the observer
+  # callback. Reading these panels must never modify model attributes.
+  class ModelStateObserver < Sketchup::ModelObserver
+    def onTransactionCommit(model); SU_MCP.model_changed(model); end
+    def onTransactionUndo(model); SU_MCP.model_changed(model); end
+    def onTransactionRedo(model); SU_MCP.model_changed(model); end
+    def onTransactionAbort(model); SU_MCP.model_changed(model); end
+    def onActivePathChanged(model); SU_MCP.model_changed(model); end
+  end
+
+  class AppStateObserver < Sketchup::AppObserver
+    def expectsStartupModelNotifications; true; end
+    def onNewModel(model); SU_MCP.activate_model(model); end
+    def onOpenModel(model); SU_MCP.activate_model(model); end
+    def onActivateModel(model); SU_MCP.activate_model(model); end
+  end
+
+  def self.activate_model(model)
+    return if @state_model.equal?(model)
+
+    @state_model.remove_observer(@model_observer) if @state_model && @model_observer
+    @state_model = model
+    @model_observer ||= ModelStateObserver.new
+    model.add_observer(@model_observer) if model
+    @schedule = @exported = @built = nil
+    @errors = {}
+    queue_model_refresh
+  end
+
+  def self.model_changed(model)
+    return unless model.equal?(Sketchup.active_model)
+
+    activate_model(model)
+    @schedule = @exported = @built = nil
+    queue_model_refresh
+  end
+
+  def self.queue_model_refresh
+    return if @refresh_pending
+
+    @refresh_pending = true
+    UI.start_timer(0, false) do
+      @refresh_pending = false
+      [:routes, :storeys, :schedule].each { |key| push(key) }
+    end
+  end
+
   def self.state_for(key)
+    activate_model(Sketchup.active_model)
     base = case key
            when :server   then server_state
            when :storeys  then { "storeys" => Bim::Storey.all(Sketchup.active_model) }
@@ -2200,12 +2324,13 @@ module SU_MCP
   # and a list that quietly went stale is worse than no list.
   def self.routes_state
     model  = Sketchup.active_model
-    routes = Bim::Route.all(model).map do |group|
+    storeys = Bim::Storey.all(model)
+    routes = Bim::Route.each(model).map do |group, transform|
       label = Bim::Label.read(group)
       {
         "id"          => group.entityID,
-        "metres"      => Bim::Route.metres(group),
-        "storey"      => Bim::Storey.of_route(model, group),
+        "metres"      => Bim::Route.metres(group, transform: transform),
+        "storey"      => Bim::Storey.of_route(model, group, storeys, transform: transform),
         "labelled"    => !label.nil?,
         "system"      => label && label[:system],
         "diameter_mm" => label && label[:diameter_mm],
@@ -2234,7 +2359,7 @@ module SU_MCP
 
   def self.find_route!(model, id)
     entity = model.find_entity_by_id(id.to_i)
-    raise "Không còn tuyến #{id} trong mô hình" if entity.nil?
+    raise "Không còn tuyến #{id} trong mô hình" unless entity.is_a?(Sketchup::Group) && Bim::Route.route?(entity)
 
     entity
   end
@@ -2253,10 +2378,15 @@ module SU_MCP
 
     # Selecting it in SketchUp is the only way to tell which pipe a row is.
     dialog.add_action_callback("pick") do |_c, id|
-      guard(:routes) do
+      begin
         model = Sketchup.active_model
+        route = find_route!(model, id)
         model.selection.clear
-        model.selection.add(find_route!(model, id))
+        model.selection.add(route)
+        errors[:routes] = nil
+      rescue StandardError => e
+        errors[:routes] = e.message
+        push(:routes)
       end
     end
 
@@ -2324,6 +2454,9 @@ module SU_MCP
 
   unless file_loaded?(__FILE__)
     @server = Server.new
+    @app_observer = AppStateObserver.new
+    Sketchup.add_observer(@app_observer)
+    activate_model(Sketchup.active_model)
     @server.on_change = -> { SU_MCP.push(:server) }
 
     menu    = UI.menu("Plugins").add_submenu("Phanton Sketchup MCP")

@@ -120,6 +120,30 @@ module UI
 end
 
 module Geom
+  class Transformation
+    def initialize(values = nil)
+      @m = values || [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    end
+    def self.translation(values)
+      x, y, z = values
+      new([[1.0, 0.0, 0.0, x.to_f], [0.0, 1.0, 0.0, y.to_f], [0.0, 0.0, 1.0, z.to_f], [0.0, 0.0, 0.0, 1.0]])
+    end
+    def self.scaling(value)
+      new([[value.to_f, 0.0, 0.0, 0.0], [0.0, value.to_f, 0.0, 0.0], [0.0, 0.0, value.to_f, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    end
+    def *(other)
+      self.class.new(Array.new(4) { |r| Array.new(4) { |c| (0...4).sum { |k| @m[r][k] * other.matrix[k][c] } } })
+    end
+    def transform_point(point)
+      values = [point.x, point.y, point.z, 1.0]
+      result = (0...3).map { |r| (0...4).sum { |c| @m[r][c] * values[c] } }
+      Point3d.new(*result)
+    end
+    def to_a; @m.flatten; end
+    protected
+    def matrix; @m; end
+  end
+
   class Point3d
     attr_accessor :x, :y, :z
     def initialize(x = 0, y = 0, z = 0); @x = x.to_f; @y = y.to_f; @z = z.to_f; end
@@ -127,6 +151,7 @@ module Geom
     def distance(other)
       Math.sqrt((@x - other.x)**2 + (@y - other.y)**2 + (@z - other.z)**2)
     end
+    def transform(transformation); transformation.transform_point(self); end
   end
 
   class Vector3d
@@ -179,7 +204,7 @@ module Sketchup
     def each(&b); @items.each(&b); end
     def length; @items.length; end
     def add_group
-      g = Group.new
+      g = Group.new(self)
       @items << g
       g
     end
@@ -201,21 +226,27 @@ module Sketchup
     end
     def select(&b); @items.select(&b); end
     def first(n); @items.first(n); end
+    def erase(entity); @items.delete(entity); end
   end
 
   class Group
     @@next_id = 100
     attr_reader :entities
-    attr_accessor :name
-    def initialize
+    attr_accessor :name, :transformation
+    def initialize(parent_entities = nil)
       @@next_id += 1
       @id = @@next_id
+      @parent_entities = parent_entities
       @entities = Entities.new
       @name = ""
+      @transformation = Geom::Transformation.new
+      @dicts = {}
     end
     def entityID; @id; end
     def definition; @definition ||= Definition.new(self); end
-    def erase!; true; end
+    def erase!; @parent_entities&.erase(self); true; end
+    def set_attribute(dict, key, value); (@dicts[dict] ||= {})[key] = value; true; end
+    def get_attribute(dict, key, fallback = nil); (@dicts[dict] || {}).fetch(key, fallback); end
     def typename; "Group"; end
     def bounds; BoundingBox.new; end
   end
@@ -307,4 +338,15 @@ module Sketchup
   end
   def self.send_action(_action); end
   def self.require(_f); false; end
+end
+
+# Observer registration only: focused state tests deliver lifecycle callbacks.
+module Sketchup
+  class ModelObserver; end
+  class AppObserver; end
+  def self.add_observer(observer); (@observers ||= []) << observer; true; end
+  class Model
+    def add_observer(observer); (@observers ||= []) << observer; true; end
+    def remove_observer(observer); (@observers ||= []).delete(observer); true; end
+  end
 end

@@ -92,6 +92,15 @@ out = json.loads(srv.call_tool("get_selection", {}))
 check("entities survive the envelope", out.get("entities") == [{"id": 101, "type": "group"}], out)
 check("resourceId folded in as id", out.get("id") == 101, out)
 
+print("\n[1b] scene pagination arguments reach the extension")
+srv.get_scene_info(detail=True, limit=7, offset=14)
+request = ext.seen[-1]
+check(
+    "detail, limit, and offset are forwarded",
+    request["params"]["arguments"] == {"detail": True, "limit": 7, "offset": 14},
+    request,
+)
+
 print("\n[2] eval_ruby keeps its text raw instead of guessing JSON")
 out = json.loads(srv.call_tool("eval_ruby", {"code": "6*7"}, raw_text=True))
 check("raw text preserved as a string", out.get("result") == "42", out)
@@ -103,9 +112,9 @@ for _ in range(3):
 ids = [r["id"] for r in ext.seen[before:]]
 check("3 calls reuse one connection", ids == sorted(ids) and len(set(ids)) == 3, ids)
 
-print("\n[4] oversized results are clamped to the response budget")
+print("\n[4] oversized structured results are preserved")
 out = json.loads(srv.call_tool("huge", {}))
-check("truncated with a marker", out.get("truncated") is True and len(json.dumps(out)) < srv.MAX_CHARS + 200, list(out)[:5])
+check("structured payload is not replaced by a preview", out.get("blob") == "x" * 20000, list(out)[:5])
 
 print("\n[5] extension errors become clean tool errors")
 out = json.loads(srv.call_tool("boom", {}))

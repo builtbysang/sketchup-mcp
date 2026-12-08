@@ -62,6 +62,14 @@ puts "\n[7] diameter is a free millimetre value, not a whitelist"
 odd = R.create(model, [[0, 0, 0], [1000, 0, 0]])
 L.write(odd, system: "rainwater", diameter_mm: 47, material: "PVC")
 check(failures, "47mm accepted", L.read(odd)[:diameter_mm] == 47, L.read(odd).inspect)
+L.write(odd, system: "rainwater", diameter_mm: 0.5, material: "PVC")
+check(failures, "fractional diameter is preserved", L.read(odd)[:diameter_mm] == 0.5, L.read(odd).inspect)
+begin
+  L.write(odd, system: "rainwater", diameter_mm: 0, material: "PVC")
+  check(failures, "zero diameter rejected at label boundary", false, "no raise")
+rescue StandardError => e
+  check(failures, "zero diameter rejected at label boundary", e.message.include?("greater than zero"), e.message)
+end
 
 require_relative '../su_mcp/su_mcp/bim/storey'
 S = SU_MCP::Bim::Storey
@@ -110,6 +118,25 @@ check(failures, "unlabelled surfaced, not skipped", s[:unlabelled]["routes"] == 
 check(failures, "total includes the unlabelled metres", s[:total_metres] == 11.0, s[:total_metres])
 check(failures, "rows sorted by diameter", s[:rows].map { |r| r["diameter_mm"] } == [25, 50], s[:rows].map { |r| r["diameter_mm"] }.inspect)
 
+different_material = R.create(model2, [[0, 800, 0], [1000, 800, 0]])
+L.write(different_material, system: "cold_water", diameter_mm: 50, material: "Copper")
+material_rows = SCH.build(model2)[:rows].select { |r| r["diameter_mm"] == 50 }
+check(failures, "different materials get different rows", material_rows.map { |r| r["material"] }.sort == %w[Copper PPR], material_rows.inspect)
+
+rounding_model = Sketchup::Model.new
+3.times do |index|
+  tiny = R.create(rounding_model, [[0, index, 0], [4, index, 0]])
+  L.write(tiny, system: "test", diameter_mm: 10, material: "PPR")
+end
+check(failures, "lengths round after aggregation", SCH.build(rounding_model)[:rows].first["metres"] == 0.01,
+      SCH.build(rounding_model)[:rows].first.inspect)
+mixed_rounding = Sketchup::Model.new
+labelled_tiny = R.create(mixed_rounding, [[0, 0, 0], [4, 0, 0]])
+L.write(labelled_tiny, system: "test", diameter_mm: 10, material: "PPR")
+R.create(mixed_rounding, [[0, 1, 0], [4, 1, 0]])
+check(failures, "total rounds before its labelled and unlabelled parts", SCH.build(mixed_rounding)[:total_metres] == 0.01,
+      SCH.build(mixed_rounding).inspect)
+
 puts "\n[11] an edited route is re-measured, never remembered"
 before = SCH.build(model2)[:total_metres]
 a.entities.add_edges([Geom::Point3d.new(4000 / 25.4, 0, 0), Geom::Point3d.new(6000 / 25.4, 0, 0)])
@@ -143,6 +170,48 @@ SO.build(model2, b)
 check(failures, "building a solid does not change any quantity",
       SCH.build(model2)[:total_metres] == metres_before, SCH.build(model2)[:total_metres])
 
+puts "\n[13b] route identity survives renaming and legacy reads remain pure"
+a.name = "Cold water main"
+check(failures, "metadata route survives rename", R.all(model2).include?(a))
+legacy = model2.entities.add_group
+legacy.entities.add_edges(Geom::Point3d.new(0, 0, 0), Geom::Point3d.new(10, 0, 0))
+legacy.name = "MEP Route"
+check(failures, "legacy name-only route still discovered", R.all(model2).include?(legacy))
+check(failures, "legacy route receives stable identity", !R.id(legacy).to_s.empty?)
+check(failures, "route reads do not add metadata", legacy.get_attribute(R::DICT, R::KIND_KEY, nil).nil?)
+copy = model2.entities.add_group
+copy.name = legacy.name
+check(failures, "copies derive a distinct route identity", R.id(copy) != R.id(legacy), "#{R.id(copy)} / #{R.id(legacy)}")
+not_a_route = model2.entities.add_group
+not_a_route.name = "MEP Route"
+not_a_route.set_attribute(R::DICT, R::KIND_KEY, "other")
+check(failures, "explicit other metadata overrides a legacy-looking name", !R.all(model2).include?(not_a_route))
+
+puts "\n[13c] nested route transforms are measured in world space"
+nested_model = Sketchup::Model.new
+outer = nested_model.entities.add_group
+outer.transformation = Geom::Transformation.scaling(2)
+nested_route = R.create(outer, [[0, 0, 0], [1000, 0, 0]])
+nested_route.transformation = Geom::Transformation.translation([10, 0, 0])
+check(failures, "nested route is discovered", R.all(nested_model) == [nested_route], R.all(nested_model).inspect)
+located_route, world_transform = R.each(nested_model).first
+check(failures, "nested scale affects route length", (R.metres(located_route, transform: world_transform) - 2.0).abs < 1e-9,
+      R.metres(located_route, transform: world_transform))
+outer.transformation = Geom::Transformation.scaling(3)
+located_route, world_transform = R.each(nested_model).first
+check(failures, "a later traversal sees changed transforms", (R.metres(located_route, transform: world_transform) - 3.0).abs < 1e-9,
+      R.metres(located_route, transform: world_transform))
+
+# Check translation as well as scale at the public schedule/build boundaries.
+outer.transformation = Geom::Transformation.translation([0, 0, 4000 / 25.4]) * Geom::Transformation.scaling(3)
+S.declare(nested_model, [{ "name" => "Ground", "elevation_mm" => 0 }, { "name" => "Upper", "elevation_mm" => 3000 }])
+L.write(nested_route, system: "nested", diameter_mm: 20, material: "PPR")
+nested_schedule = SCH.build(nested_model)
+check(failures, "nested schedule uses world height and length", nested_schedule[:rows].first["storey"] == "Upper" && nested_schedule[:total_metres] == 3.0, nested_schedule.inspect)
+SO.rebuild_all(nested_model)
+solid_start = SO.all(nested_model).first.entities.grep(Sketchup::Edge).first.start.position
+check(failures, "nested solid starts at world coordinates", (solid_start.x - 30).abs < 1e-9 && (solid_start.z - 4000 / 25.4).abs < 1e-9, solid_start.to_a.inspect)
+
 puts "\n[14] extruding needs a diameter"
 begin
   SO.build(model2, orphan)
@@ -154,6 +223,21 @@ end
 puts "\n[15] rebuilding replaces the old solids instead of stacking them"
 built = SO.rebuild_all(model2)
 check(failures, "one solid per labelled route", built == R.all(model2).count { |r| L.labelled?(r) }, built)
+solids_before = SO.all(model2).dup
+SO.rebuild_all(model2)
+check(failures, "unchanged solids are retained", SO.all(model2).map(&:entityID).sort == solids_before.map(&:entityID).sort,
+      SO.all(model2).map(&:entityID).inspect)
+a.entities.add_edges(Geom::Point3d.new(6000 / 25.4, 0, 0), Geom::Point3d.new(7000 / 25.4, 0, 0))
+old_a_solid = SO.all(model2).find { |g| g.get_attribute(R::DICT, SO::ROUTE_ID_KEY, nil) == R.id(a) }
+SO.rebuild_all(model2)
+new_a_solid = SO.all(model2).find { |g| g.get_attribute(R::DICT, SO::ROUTE_ID_KEY, nil) == R.id(a) }
+check(failures, "changed route rebuilds only its linked solid", old_a_solid.entityID != new_a_solid.entityID, "#{old_a_solid.entityID} -> #{new_a_solid.entityID}")
+moved_solid = new_a_solid
+moved_solid.transformation = Geom::Transformation.translation([10, 0, 0])
+SO.rebuild_all(model2)
+restored_solid = SO.all(model2).find { |g| g.get_attribute(R::DICT, SO::ROUTE_ID_KEY, nil) == R.id(a) }
+check(failures, "a displaced solid is rebuilt", moved_solid.entityID != restored_solid.entityID,
+      "#{moved_solid.entityID} -> #{restored_solid.entityID}")
 
 puts "\n#{failures.empty? ? "ALL BIM CHECKS PASSED" : "FAILED: #{failures.join(', ')}"}"
 exit(failures.empty? ? 0 : 1)

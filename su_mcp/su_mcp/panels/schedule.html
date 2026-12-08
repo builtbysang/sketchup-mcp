@@ -32,7 +32,7 @@
   </div>
 
   <div class="total" id="total" hidden>
-    <span class="k">Tổng đã đo</span><span class="v" id="totalValue">—</span>
+    <span class="k">Tổng tất cả tuyến</span><span class="v" id="totalValue">—</span>
   </div>
 
   <button class="btn btn-solid" id="export" disabled>Xuất CSV</button>
@@ -88,7 +88,7 @@
       b.textContent = un.routes + ' tuyến chưa gán hệ thống';
       warn.appendChild(b);
       warn.appendChild(document.createTextNode(
-        metres(un.metres) + ' m — không được tính vào tổng bên dưới.'));
+        metres(un.metres) + ' m — không có trong bảng chi tiết, nhưng đã tính vào tổng bên dưới.'));
     }
 
     var saved = el('saved');

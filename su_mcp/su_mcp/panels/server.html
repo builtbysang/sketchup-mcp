@@ -52,16 +52,16 @@
   // Ruby pushes state here; the page never guesses it.
   function render(s) {
     var running = !!s.running;
-    var busy = running && (s.clients || 0) > 0;
+    var connected = running && (s.clients || 0) > 0;
 
-    // The mark says three different things, so it has three states: dead,
-    // listening, and actually carrying traffic.
-    document.body.className = running ? (busy ? 'busy' : 'live') : (s.error ? 'broken' : 'idle');
+    // The mark distinguishes stopped, listening, and connected states. The
+    // server state exposes open clients, but not whether bytes are in flight.
+    document.body.className = running ? 'live' : (s.error ? 'broken' : 'idle');
     document.getElementById('markTitle').textContent =
-      busy ? 'Đang truyền' : (running ? 'Đang chờ kết nối' : (s.error ? 'Hỏng' : 'Đã dừng'));
+      connected ? 'Đã kết nối' : (running ? 'Đang chờ kết nối' : (s.error ? 'Hỏng' : 'Đã dừng'));
 
     el('state').className = 'state ' + (running ? 'on' : (s.error ? 'err' : 'off'));
-    el('stateText').textContent = running ? 'Đang chạy' : (s.error ? 'Không bật được' : 'Đã dừng');
+    el('stateText').textContent = connected ? 'Đã kết nối' : (running ? 'Đang chờ kết nối' : (s.error ? 'Không bật được' : 'Đã dừng'));
     el('addr').textContent = s.host + ':' + s.port;
 
     el('start').hidden = running;

@@ -15,7 +15,6 @@ __version__ = "0.1.18"
 HOST = os.environ.get("SKETCHUP_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SKETCHUP_MCP_PORT", "9876"))
 TIMEOUT = float(os.environ.get("SKETCHUP_MCP_TIMEOUT", "60"))
-MAX_CHARS = int(os.environ.get("SKETCHUP_MCP_MAX_CHARS", "4000"))
 DEBUG = bool(os.environ.get("SKETCHUP_MCP_DEBUG"))
 
 logging.basicConfig(
@@ -206,18 +205,8 @@ def _unwrap(result: Dict[str, Any], raw_text: bool) -> Dict[str, Any]:
 
 
 def _respond(payload: Dict[str, Any]) -> str:
-    """Serialise a tool result, keeping it inside the response budget."""
-    text = json.dumps(payload)
-    if MAX_CHARS <= 0 or len(text) <= MAX_CHARS:
-        return text
-    return json.dumps(
-        {
-            "success": payload.get("success", True),
-            "truncated": True,
-            "total_chars": len(text),
-            "preview": text[:MAX_CHARS],
-        }
-    )
+    """Serialise a tool result without discarding any structured fields."""
+    return json.dumps(payload)
 
 
 def call_tool(name: str, arguments: Dict[str, Any], raw_text: bool = False) -> str:
@@ -259,13 +248,18 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-def get_scene_info(detail: bool = False, limit: int = 100) -> str:
+def get_scene_info(detail: bool = False, limit: int = 100, offset: int = 0) -> str:
     """Summarise the active model: counts, bounds, units, top-level entities.
 
     Returns names and ids only by default. Set detail=True to also get each
-    entity's bounding box plus the layer and material lists.
+    entity's bounding box plus the layer and material lists. ``limit`` and
+    ``offset`` page the top-level entity list. Bounds are always in inches,
+    regardless of the model's display units; the response also reports the
+    display units.
     """
-    return call_tool("get_scene_info", {"detail": detail, "limit": limit})
+    return call_tool(
+        "get_scene_info", {"detail": detail, "limit": limit, "offset": offset}
+    )
 
 
 @mcp.tool()
@@ -486,8 +480,9 @@ def eval_ruby(code: str) -> str:
     The cheapest way to build anything non-trivial: one call can create a whole
     assembly, and it is a single undo step. Local variables persist between
     calls, so you can keep a reference (e.g. `legs = ...`) and reuse it later
-    instead of re-sending context. Output is truncated past
-    SKETCHUP_MCP_MAX_CHARS, so return ids or counts rather than whole objects.
+    instead of re-sending context. Raw text remains bounded by the SketchUp
+    extension's SKETCHUP_MCP_MAX_CHARS setting; structured tool results are
+    preserved in full.
     """
     return call_tool("eval_ruby", {"code": code}, raw_text=True)
 
